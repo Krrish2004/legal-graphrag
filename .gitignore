@@ -1,0 +1,22 @@
+# Artifacts (large model files, indices, embeddings)
+artifacts/
+
+# Competition data (not redistributable)
+court_considerations.csv
+laws_de.csv
+train.csv
+val.csv
+test.csv
+sample_submission.csv
+
+# Submissions
+submission*.csv
+
+# Logs
+*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env

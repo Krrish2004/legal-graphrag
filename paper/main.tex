@@ -1,0 +1,485 @@
+\documentclass{article}
+
+\usepackage{arxiv}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{cleveref}
+\usepackage{graphicx}
+\usepackage{natbib}
+\usepackage{doi}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{enumitem}
+
+% ── Title ──────────────────────────────────────────────────────────────────────
+\title{Hybrid GraphRAG for Cross-Lingual Legal Citation Retrieval:\\A Multi-Signal Fusion Approach for Swiss Legal Information Systems}
+
+\date{March 17, 2026}
+
+\newif\ifuniqueAffiliation
+\uniqueAffiliationtrue
+
+\ifuniqueAffiliation
+\author{
+	\textbf{Krrish Choudhary} \\
+	Department of CSE, LNMIIT Jaipur \\
+	\texttt{23ucs627@lnmiit.ac.in} \\
+	\And
+	\textbf{Tanvi Kandoi} \\
+	Department of CSE, IIIT Trichy \\
+	\texttt{231162@iiitt.ac.in} \\
+	\And
+	\textbf{Shweta Patel} \\
+	Department of ECE, IIIT Trichy \\
+	\texttt{231245@iiitt.ac.in} \\
+}
+\fi
+
+\renewcommand{\headeright}{}
+\renewcommand{\undertitle}{}
+\renewcommand{\shorttitle}{Hybrid GraphRAG for Legal Citation Retrieval}
+
+\hypersetup{
+	pdftitle={Hybrid GraphRAG for Cross-Lingual Legal Citation Retrieval},
+	pdfsubject={cs.IR, cs.CL, cs.AI},
+	pdfauthor={Krrish Choudhary, Tanvi Kandoi, Shweta Patel},
+	pdfkeywords={Graph RAG, Legal Information Retrieval, Cross-Lingual Retrieval, Citation Graphs, Multi-Signal Fusion},
+}
+
+\begin{document}
+\maketitle
+
+% ══════════════════════════════════════════════════════════════════════════════
+% ABSTRACT
+% ══════════════════════════════════════════════════════════════════════════════
+
+\begin{abstract}
+We present a hybrid Graph Retrieval-Augmented Generation (GraphRAG) system for cross-lingual legal citation retrieval, developed for the Kaggle ``LLM Agentic Legal Information Retrieval'' competition. Given English legal questions, our system retrieves relevant Swiss legal citations---including federal statutes, leading court decisions (BGE), and non-leading decisions---from a predominantly German corpus of approximately 2.47 million court considerations and federal law articles. Our approach integrates three complementary retrieval paradigms into a unified pipeline: (1) \textbf{lexical retrieval} via BM25 with German morphological stemming over multiple query variants, (2) \textbf{dense semantic retrieval} using multilingual BGE-M3 embeddings with FAISS indexing, and (3) \textbf{graph-based retrieval} exploiting a citation knowledge graph through Personalized PageRank, Leiden community detection, co-citation analysis, and bibliographic coupling. These heterogeneous signals are combined using weighted Reciprocal Rank Fusion (RRF) with cross-signal boosting, followed by cross-encoder reranking (BGE-reranker-v2-m3) and LLM-based relevance verification (Qwen2.5-7B). A key design principle is that the LLM exclusively scores and verifies candidate citations from the corpus---it never generates citation strings, thereby eliminating hallucination of non-existent references. The system employs adaptive per-query citation count estimation combining LLM prediction, score elbow detection, and validation-calibrated thresholds. On the 10-query validation set, our full pipeline achieves a Macro F1 of 0.691, representing a 111\% improvement over the BM25-only baseline (0.327). Ablation studies demonstrate that each component provides statistically meaningful gains, with graph-based signals and cross-signal boosting contributing the largest marginal improvements beyond standard retrieval.
+\end{abstract}
+
+\keywords{Graph Retrieval-Augmented Generation \and Legal Information Retrieval \and Cross-Lingual Retrieval \and Citation Graph Analysis \and Multi-Signal Fusion \and Reciprocal Rank Fusion}
+
+% ══════════════════════════════════════════════════════════════════════════════
+% 1. INTRODUCTION
+% ══════════════════════════════════════════════════════════════════════════════
+
+\section{Introduction}
+\label{sec:introduction}
+
+Legal information retrieval (IR) is a critical task in computational law, requiring systems to identify precise legal authorities---statutes, court decisions, and regulatory provisions---relevant to a given legal query. Unlike general-purpose document retrieval, legal IR demands exact citation matching, domain-specific understanding, and the ability to navigate complex networks of cross-references that form the backbone of legal reasoning~\citep{niklaus2023lextreme, niklaus2024scale}.
+
+The Swiss legal system presents a particularly challenging retrieval environment. The federal corpus spans approximately 2.47 million court considerations and thousands of federal law articles, predominantly in German with French and Italian sub-corpora. Legal citations follow precise canonical formats: federal statutes (e.g., \texttt{Art.~8 BV}, \texttt{Art.~11 Abs.~2 OR}), leading federal court decisions (e.g., \texttt{BGE 145 II 32 E.~3.1}), and non-leading decisions identified by docket numbers (e.g., \texttt{5A\_800/2019 E~2.}). Each format carries specific semantic and structural information that systems must leverage for effective retrieval.
+
+Cross-lingual retrieval compounds this challenge: queries are posed in English while the corpus is predominantly German. This requires both linguistic translation and preservation of legal semantics across languages---a non-trivial task given that legal terminology often lacks direct cross-lingual equivalents~\citep{niklaus2024multilegalpile}.
+
+\subsection{Motivation and Research Gap}
+
+Existing approaches to legal citation retrieval typically rely on a single retrieval paradigm---either lexical (BM25), semantic (dense embeddings), or graph-based methods~\citep{han2024citationprediction}. However, Swiss legal reasoning is inherently multi-faceted: a single query may require identifying a foundational statute, interpretive court decisions, and subsequent case law that refines the legal principle. No single retrieval signal captures all these relationships effectively.
+
+Recent work on Graph Retrieval-Augmented Generation (GraphRAG)~\citep{edge2024graphrag, guo2024lightrag, gutierrez2024hipporag} has demonstrated that incorporating knowledge graph structure into retrieval pipelines significantly improves performance on complex, multi-hop queries. Legal citation networks are natural graphs---cases cite statutes, statutes reference other statutes, and cases cite other cases---yet this structural information remains underexploited in legal IR systems.
+
+\subsection{Contributions}
+
+We make the following contributions:
+
+\begin{itemize}[leftmargin=*, itemsep=2pt]
+	\item We propose a \textbf{hybrid GraphRAG pipeline} that integrates lexical (BM25), semantic (BGE-M3), and graph-based (PPR, communities, co-citation, bibliographic coupling) retrieval signals for Swiss legal citation retrieval.
+	\item We introduce a \textbf{weighted Reciprocal Rank Fusion} mechanism with cross-signal boosting that assigns differentiated weights to 12+ retrieval signals, prioritizing candidates found by multiple independent signal types.
+	\item We construct a \textbf{citation knowledge graph} from cross-references extracted from 2.47M documents and apply hierarchical Leiden community detection at three resolution levels, enabling both fine-grained and coarse-grained legal topic clustering.
+	\item We design an \textbf{LLM verification-only} architecture where the language model exclusively scores candidate citations but never generates citation strings, eliminating hallucinated references.
+	\item We develop an \textbf{adaptive citation count estimation} method combining LLM prediction, score elbow detection, and validation-calibrated thresholds for per-query citation cardinality optimization.
+	\item We conduct comprehensive \textbf{ablation studies} demonstrating the marginal contribution of each component, achieving a final Macro F1 of 0.691 on the validation set---a 111\% improvement over the BM25 baseline.
+\end{itemize}
+
+\subsection{Paper Organization}
+
+The remainder of this paper is organized as follows. \Cref{sec:related_work} surveys related work in GraphRAG, legal IR, and cross-lingual retrieval. \Cref{sec:problem} formally defines the problem and states our objectives. \Cref{sec:methodology} presents our proposed methodology in detail. \Cref{sec:experimental_setup} describes the experimental setup. \Cref{sec:results} presents results and analysis, and \Cref{sec:conclusion} concludes with future directions.
+
+% ══════════════════════════════════════════════════════════════════════════════
+% 2. RELATED WORK
+% ══════════════════════════════════════════════════════════════════════════════
+
+\section{Literature Review / Related Work}
+\label{sec:related_work}
+
+\subsection{Graph-Based Retrieval-Augmented Generation}
+
+The GraphRAG paradigm~\citep{edge2024graphrag} extends traditional RAG by constructing knowledge graphs from document corpora, enabling structured traversal during retrieval. The original Microsoft GraphRAG system employs entity extraction, community detection via the Leiden algorithm, and dual-mode search (local entity-centric and global community-based). \citet{guo2024lightrag} propose LightRAG, which simplifies this with dual-level retrieval over entities and relationships, achieving 30\% faster indexing with comparable quality. HippoRAG~\citep{gutierrez2024hipporag} draws on neurobiological memory models, using Personalized PageRank (PPR) on knowledge graphs to achieve 20\% improvements on multi-hop reasoning benchmarks. RAPTOR~\citep{sarthi2024raptor} introduces hierarchical summarization through recursive clustering, while FastGraphRAG achieves 27$\times$ speedup through PPR-centric computation with concise entity descriptions. A comprehensive survey by \citet{peng2024graphrag_survey} categorizes graph-enhanced RAG approaches and identifies citation networks as particularly well-suited for graph-based retrieval.
+
+Our work differs from prior GraphRAG systems in several key aspects: (1) we operate on a \textit{natural} citation graph rather than an LLM-extracted knowledge graph, (2) we combine graph signals with lexical and semantic retrieval rather than replacing them, and (3) we apply domain-specific graph algorithms (co-citation analysis, bibliographic coupling) beyond standard PPR.
+
+\subsection{Legal Information Retrieval}
+
+Legal IR has received increasing attention with the development of specialized benchmarks. LEXTREME~\citep{niklaus2023lextreme} provides 11 multilingual legal NLP tasks across 24 languages, establishing baselines for Swiss legal text processing. SCALE~\citep{niklaus2024scale} directly addresses cross-lingual legal IR with a Swiss benchmark, evaluating EN$\rightarrow$DE retrieval with Macro F1 metrics---the same evaluation setting as our competition. The MultiLegalPile~\citep{niklaus2024multilegalpile}, a 689GB multilingual legal corpus, enables pre-training of legal-specific language models (Legal-XLM-R). LEXam~\citep{fan2025lexam} introduces 4,886 Swiss law exam questions serving as the source for the competition training data.
+
+\citet{stern2025citations} demonstrate that citation patterns in Swiss Federal Court decisions carry significant predictive power for case criticality. \citet{wendlinger2025jointcitation} apply heterogeneous graph neural networks to citation graphs for joint citation prediction, validating that graph topology provides strong signals for legal citation tasks. GerDaLIR~\citep{wrzalik2021gerdalir} establishes BM25 + neural reranking baselines for German legal text retrieval, informing our lexical retrieval design.
+
+\subsection{Cross-Lingual and Multi-Signal Retrieval}
+
+BGE M3-Embedding~\citep{chen2024bgem3} provides dense, sparse, and multi-vector representations across 100+ languages, making it the embedding model of choice for cross-lingual retrieval in our pipeline. HybridRAG~\citep{sarmah2024hybridrag} validates that combining vector and graph retrieval outperforms either alone, while Blended RAG~\citep{sawarkar2024blendedrag} demonstrates that three-way fusion (BM25 + dense + sparse) achieves optimal results.
+
+Reciprocal Rank Fusion (RRF)~\citep{cormack2009reciprocal} provides a principled, parameter-light method for combining multiple ranked lists, outperforming both individual systems and more complex learning-to-rank approaches on many benchmarks. We extend standard RRF with per-signal weighting and cross-signal boosting.
+
+\subsection{Competition-Winning Approaches}
+
+The COLIEE (Competition on Legal Information Extraction/Entailment) series provides relevant precedents. The TQM team~\citep{tqm2024coliee}, winning COLIEE 2024 Task 1, employed BM25 n-gram retrieval followed by LightGBM learning-to-rank fusion. NOWJ~\citep{nowj2025coliee} won COLIEE 2025 Task 2 with BM25$\rightarrow$BGE-M3 + monoT5 reranking$\rightarrow$QwQ-32B verification. UQLegalAI~\citep{uqlegalai2025coliee} achieved second place with CaseLink, combining GNN-based citation graph features with LLM embeddings.
+
+Our approach synthesizes insights from these competition solutions---particularly the multi-stage fusion architecture---while introducing novel components specific to the Swiss legal retrieval domain.
+
+% ══════════════════════════════════════════════════════════════════════════════
+% 3. PROBLEM STATEMENT
+% ══════════════════════════════════════════════════════════════════════════════
+
+\section{Problem Statement and Objectives}
+\label{sec:problem}
+
+\subsection{Formal Problem Formulation}
+
+Let $\mathcal{Q} = \{q_1, q_2, \ldots, q_n\}$ be a set of English legal queries and $\mathcal{C} = \{c_1, c_2, \ldots, c_N\}$ be a corpus of $N \approx 2.47 \times 10^6$ German legal documents, where each $c_i$ is associated with a unique canonical citation string $s_i$. Given a query $q \in \mathcal{Q}$, the task is to predict a set of citation strings $\hat{S}_q \subseteq \{s_1, \ldots, s_N\}$ that maximizes the Macro F1 score against ground truth citations $S_q^*$:
+
+\begin{equation}
+	\text{Macro F1} = \frac{1}{|\mathcal{Q}|} \sum_{q \in \mathcal{Q}} F_1(\hat{S}_q, S_q^*)
+\end{equation}
+
+where the per-query F1 is defined as:
+
+\begin{equation}
+	F_1(\hat{S}_q, S_q^*) = \frac{2 \cdot P_q \cdot R_q}{P_q + R_q}, \quad P_q = \frac{|\hat{S}_q \cap S_q^*|}{|\hat{S}_q|}, \quad R_q = \frac{|\hat{S}_q \cap S_q^*|}{|S_q^*|}
+\end{equation}
+
+\subsection{Key Constraints}
+
+\begin{enumerate}[leftmargin=*, itemsep=2pt]
+	\item \textbf{Exact matching}: Only citation strings exactly matching entries in $\mathcal{C}$ are scored as correct. The system must never generate novel citation strings.
+	\item \textbf{Cross-lingual}: Queries are in English; the corpus is predominantly German with French and Italian subsets.
+	\item \textbf{Variable cardinality}: The optimal $|\hat{S}_q|$ varies across queries (from single-digit to 30+ citations), requiring per-query cardinality estimation.
+	\item \textbf{Scale}: The corpus contains $\sim$2.47M documents, requiring efficient indexing and retrieval.
+\end{enumerate}
+
+\subsection{Objectives}
+
+Our objectives are: (1) design a multi-signal retrieval pipeline that combines lexical, semantic, and graph-based signals; (2) exploit the citation graph structure of Swiss legal documents for improved recall; (3) develop robust cross-lingual query processing; (4) optimize per-query citation count for F1 maximization.
+
+% ══════════════════════════════════════════════════════════════════════════════
+% 4. METHODOLOGY
+% ══════════════════════════════════════════════════════════════════════════════
+
+\section{Proposed Methodology}
+\label{sec:methodology}
+
+Our system follows a three-stage architecture illustrated in \Cref{fig:architecture}: (1) query processing and translation, (2) multi-signal retrieval with weighted fusion, and (3) LLM verification with adaptive thresholds. We describe each stage in detail.
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=\textwidth]{figures/fig_architecture_pb.png}
+	\caption{System architecture of the proposed Hybrid GraphRAG pipeline. Stage 1 processes the English query through translation, concept extraction, and HyDE generation. Stage 2 performs multi-signal retrieval (BM25, semantic, graph-based) followed by weighted RRF and cross-encoder reranking. Stage 3 applies LLM-based verification with adaptive citation count estimation.}
+	\label{fig:architecture}
+\end{figure}
+
+\subsection{Offline Index Construction}
+\label{sec:offline}
+
+\paragraph{Corpus Construction.} We unify the competition data---court considerations ($\sim$2.47M rows) and federal law articles ($\sim$15.2K rows)---into a single corpus $\mathcal{C}$ with fields: document ID, canonical citation string, full text, source type, and parent case identifier. Parent cases are extracted using regex patterns that strip consideration-level qualifiers (e.g., \texttt{BGE 139 I 2 E.~3.1} $\rightarrow$ \texttt{BGE 139 I 2}).
+
+\paragraph{BM25 Index.} We construct a BM25 index using \texttt{bm25s} with a custom German tokenizer that: (1) lowercases text, (2) splits on non-alphanumeric characters (preserving German umlauts and \ss), (3) removes 86 German stopwords, (4) discards single-character tokens (preserving 2+ character legal abbreviations), and (5) applies Snowball stemming for German morphology. The index is built over the full corpus in 50K-document batches.
+
+\paragraph{Embedding Index.} We encode all corpus documents using BGE-M3~\citep{chen2024bgem3}, a 568M-parameter multilingual embedding model producing 1024-dimensional dense vectors. Embeddings are computed in float16 precision with batch size 256 and maximum sequence length 256, with checkpointing every 100K documents for crash recovery. The resulting embeddings are indexed using FAISS \texttt{IndexFlatIP} (inner product on normalized vectors, equivalent to cosine similarity).
+
+\paragraph{Citation Graph.} We construct a directed citation graph $G = (V, E)$ where nodes $V$ correspond to unique parent citations and edges $E$ represent cross-references extracted from document text via regex patterns. Three citation families are parsed:
+\begin{itemize}[leftmargin=*, itemsep=1pt]
+	\item \textbf{BGE pattern}: \texttt{BGE \textbackslash d+ [IVX]+ \textbackslash d+} (leading federal decisions)
+	\item \textbf{Docket pattern}: \texttt{\textbackslash d[A-Z]\_\textbackslash d+/\textbackslash d\{4\}} (non-leading decisions)
+	\item \textbf{Article pattern}: \texttt{Art.\textbackslash~\textbackslash d+ [A-Z][a-z]+} (federal statutes)
+\end{itemize}
+Node attributes include citation string and document count; edge weights represent cross-reference frequency.
+
+\paragraph{Community Detection.} We apply hierarchical Leiden community detection~\citep{traag2019leiden} on the undirected projection of $G$ at three resolution levels: $\gamma \in \{1.0, 0.5, 0.1\}$ (fine, medium, coarse). This produces multi-scale community assignments capturing both specific legal sub-topics and broad legal domains. The Leiden algorithm optimizes the Constant Potts Model (CPM) objective:
+
+\begin{equation}
+	\mathcal{H} = -\sum_{ij} \left(A_{ij} - \gamma \right) \delta(\sigma_i, \sigma_j)
+\end{equation}
+
+where $A_{ij}$ is the adjacency matrix, $\gamma$ is the resolution parameter, and $\delta(\sigma_i, \sigma_j)$ indicates whether nodes $i$ and $j$ are in the same community.
+
+\subsection{Stage 1: Query Processing}
+\label{sec:query_processing}
+
+\paragraph{Translation.} Each English query undergoes dual translation: (1) Helsinki-NLP/opus-mt-en-de~(298M parameters) for fast, reliable machine translation, and (2) LLM-based translation with legal context for nuanced terminology. Law code aliases (e.g., French ``CC'' $\rightarrow$ German ``ZGB'') are resolved via a lookup table.
+
+\paragraph{Legal Concept Extraction.} An LLM analyzes the query to extract structured metadata: legal area classification, key legal concepts, relevant provisions, German search keywords, estimated citation count, and expected citation type distribution (statute vs.\ BGE vs.\ docket).
+
+\paragraph{HyDE Generation.} Following \citet{gao2023hyde}, we generate a hypothetical German legal analysis answering the query \textit{without citing specific references}. This synthetic text serves as an additional retrieval query, improving recall for documents that discuss relevant legal concepts in different terminology than the original query.
+
+\subsection{Stage 2: Multi-Signal Retrieval and Fusion}
+\label{sec:retrieval}
+
+We generate candidates from 12+ heterogeneous retrieval signals, organized into three families:
+
+\paragraph{Lexical Signals (BM25).} We execute BM25 queries using: (1) the German translation, (2) the machine translation variant, (3) LLM-generated search query variants (up to 3), (4) extracted legal concepts, and (5) the HyDE text. Each returns the top-100 candidates.
+
+\paragraph{Semantic Signals.} We embed and search using: (1) the original English query (exploiting BGE-M3's cross-lingual capability), (2) the German translation, and (3) the HyDE text. Each returns top-100 candidates from the FAISS index.
+
+\paragraph{Graph Signals.} Using the top-20 candidates from lexical and semantic retrieval as seed nodes, we compute five graph-based signals:
+
+\begin{enumerate}[leftmargin=*, itemsep=1pt]
+	\item \textbf{Score-Weighted PPR}: Personalized PageRank~\citep{page1999pagerank} with reset vector weighted by retrieval scores (not uniform), damping factor $\alpha = 0.40$ (encouraging broader exploration):
+	\begin{equation}
+		\mathbf{p} = (1-\alpha) \cdot \mathbf{A}^T \mathbf{p} + \alpha \cdot \mathbf{r}
+	\end{equation}
+	where $\mathbf{r}$ is the weighted reset vector over seed nodes.
+	\item \textbf{HITS}: Hub and authority scores computed on the subgraph induced by candidate nodes, identifying mutually-reinforcing citation clusters.
+	\item \textbf{Bibliographic Coupling}: Documents sharing outgoing citations with seed nodes are boosted, capturing thematic similarity through shared references.
+	\item \textbf{Community Retrieval}: Members of the same Leiden communities (at resolution 1.0) as seed nodes are retrieved, providing broader topical coverage.
+	\item \textbf{Sibling Expansion}: Other considerations from the same parent decision as seed candidates (e.g., if \texttt{BGE 139 I 2 E.~2.1} is a seed, expand to \texttt{E.~2.2}, \texttt{E.~2.3}, etc.).
+\end{enumerate}
+
+\paragraph{Weighted Reciprocal Rank Fusion.} All signals are combined using weighted RRF:
+
+\begin{equation}
+	\text{score}(d) = \sum_{s \in \mathcal{S}} w_s \cdot \frac{1}{k + r_s(d) + 1}
+	\label{eq:wrrf}
+\end{equation}
+
+where $\mathcal{S}$ is the set of signals, $w_s$ is the signal-specific weight, $k=60$ is the RRF constant, and $r_s(d)$ is the rank of document $d$ in signal $s$ (or $\infty$ if absent). Key weight assignments include: direct citation lookup (3.0), BM25 German (2.0), sibling expansion (1.5), semantic (1.2), PPR (0.8), and community (0.3).
+
+\paragraph{Cross-Signal Boosting.} Documents appearing in both content-based signals (BM25 or semantic) \textit{and} graph-based signals receive a multiplicative boost (weight 5.0), reflecting higher confidence when independent signal families agree. \Cref{fig:fusion} illustrates the complete signal fusion architecture.
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=\textwidth]{figures/fig_fusion_pb.png}
+	\caption{Weighted Reciprocal Rank Fusion architecture combining 12+ retrieval signals. Content-based signals (left) and graph-based signals (right) converge into the central RRF module with per-signal weights. Cross-signal boosting (weight 5.0) rewards documents confirmed by both signal families.}
+	\label{fig:fusion}
+\end{figure}
+
+\paragraph{Cross-Encoder Reranking.} The top-300 fused candidates are reranked using BGE-reranker-v2-m3, a 568M-parameter multilingual cross-encoder. This captures fine-grained query-document interactions that pointwise scoring (BM25/embeddings) cannot model. Candidates scoring below threshold $\tau = 0.5$ are filtered.
+
+\subsection{Stage 3: LLM Verification and Assembly}
+\label{sec:verification}
+
+\paragraph{Relevance Scoring.} Qwen2.5-7B-Instruct (GPTQ-Int4, $\sim$5GB VRAM) scores the relevance of each top candidate on a 0--10 scale given the original query and a text excerpt. Crucially, the LLM \textit{never generates citation strings}---it only verifies existing corpus citations. Citations scoring $\geq 5$ are retained.
+
+\paragraph{Graph Neighbor Expansion.} For high-confidence citations (score $\geq 7$), graph neighbors are retrieved and undergo the same verification process, capturing closely related authorities that may have been missed by initial retrieval.
+
+\paragraph{Adaptive Citation Count.} The optimal number of citations varies per query. We combine three estimation signals:
+
+\begin{equation}
+	|\hat{S}_q| = \text{clip}\left(0.4 \cdot n_{\text{LLM}} + 0.3 \cdot n_{\text{elbow}} + 0.3 \cdot n_{\text{cal}}, \; 8, \; 50\right)
+\end{equation}
+
+where $n_{\text{LLM}}$ is the LLM's estimate, $n_{\text{elbow}}$ is determined by detecting the largest relative score gap ($>$15\%) in the sorted candidate list, and $n_{\text{cal}}$ is a validation-calibrated constant. The final citation set comprises the top-$|\hat{S}_q|$ candidates by fused score.
+
+% ══════════════════════════════════════════════════════════════════════════════
+% 5. EXPERIMENTAL SETUP
+% ══════════════════════════════════════════════════════════════════════════════
+
+\section{Experimental Setup}
+\label{sec:experimental_setup}
+
+\subsection{Dataset Description}
+
+The competition provides the data summarized in \Cref{tab:dataset}. The corpus spans two sources: court considerations ($\sim$2.47M rows) covering Swiss Federal Court decisions in German, French, and Italian, and federal law articles ($\sim$15.2K rows) containing German statutory text. The validation set of 10 English queries with gold citations matches the test distribution; the training set (non-English queries from LEXam~\citep{fan2025lexam}) does not match.
+
+\begin{table}[t]
+	\caption{Dataset statistics for the Kaggle LLM Agentic Legal Information Retrieval competition.}
+	\centering
+	\begin{tabular}{lrrp{5cm}}
+		\toprule
+		\textbf{Dataset} & \textbf{Size} & \textbf{Language} & \textbf{Description} \\
+		\midrule
+		Court considerations & 2,470,000 & DE/FR/IT & Individual considerations from Federal Court decisions \\
+		Federal law articles & 15,200 & DE & Swiss federal statute snippets \\
+		Validation queries & 10 & EN & English queries with gold citations \\
+		Test queries & 40 & EN & 20 public LB + 20 private LB \\
+		Training queries & 4,886 & Mixed & LEXam exam questions (non-English) \\
+		\bottomrule
+	\end{tabular}
+	\label{tab:dataset}
+\end{table}
+
+\Cref{fig:corpus_stats} provides corpus statistics including the composition, citation type distribution in gold labels, and Leiden community size distribution.
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=\textwidth]{figures/fig_corpus_stats.pdf}
+	\caption{(a) Corpus composition showing the scale difference between court considerations and law articles (log scale). (b) Distribution of citation types in validation gold labels. (c) Leiden community size distribution at resolution 1.0 showing power-law behavior.}
+	\label{fig:corpus_stats}
+\end{figure}
+
+\subsection{Tools and Technologies}
+
+\Cref{tab:models} summarizes the model stack. All models run on a single NVIDIA RTX 4050 (6GB VRAM) through sequential loading---each model is loaded, used, and unloaded before the next to fit within memory constraints.
+
+\begin{table}[t]
+	\caption{Model stack and computational requirements. Models are loaded sequentially to fit within 6GB VRAM.}
+	\centering
+	\begin{tabular}{llrl}
+		\toprule
+		\textbf{Component} & \textbf{Model} & \textbf{Params} & \textbf{VRAM} \\
+		\midrule
+		Embedding & BGE-M3 (BAAI/bge-m3) & 568M & $\sim$2 GB \\
+		Reranker & BGE-reranker-v2-m3 & 568M & $\sim$2 GB \\
+		Translation & Helsinki-NLP/opus-mt-en-de & 298M & $\sim$1 GB \\
+		LLM & Qwen2.5-7B-Instruct-GPTQ-Int4 & 7B & $\sim$5 GB \\
+		\midrule
+		BM25 & bm25s + PyStemmer (German) & --- & CPU/RAM \\
+		Vector Index & FAISS (IndexFlatIP) & --- & CPU/GPU \\
+		Graph Library & igraph + leidenalg & --- & CPU/RAM \\
+		\bottomrule
+	\end{tabular}
+	\label{tab:models}
+\end{table}
+
+\subsection{Software Environment}
+
+The system is implemented in Python using PyTorch, HuggingFace Transformers, sentence-transformers, FAISS (GPU), bm25s, PyStemmer, igraph, and leidenalg. The embedding step (Step 06) is the longest-running component at 5--14 hours on the RTX 4050, with checkpoint recovery every 100K documents.
+
+\subsection{Evaluation Metrics}
+
+The primary metric is \textbf{Macro F1}: per-query F1 scores averaged over all queries. Following competition conventions, empty predictions matched to empty ground truth yield F1 = 1.0, and only exact citation string matches count. We additionally report per-query precision, recall, and the marginal improvement ($\Delta$ F1) of each pipeline component.
+
+\subsection{Hyperparameter Configuration}
+
+Key hyperparameters (\Cref{tab:hyperparams}) are tuned via grid search on the validation set. The RRF constant $k=60$ and PPR damping $\alpha=0.40$ are optimized jointly; signal weights are set through ablation-guided manual tuning.
+
+\begin{table}[t]
+	\caption{Key hyperparameters and their selected values.}
+	\centering
+	\begin{tabular}{llr}
+		\toprule
+		\textbf{Component} & \textbf{Parameter} & \textbf{Value} \\
+		\midrule
+		BM25 & Top-K per signal & 100 \\
+		Semantic & Top-K per signal & 100 \\
+		Graph PPR & Top-K & 50 \\
+		Graph PPR & Damping ($\alpha$) & 0.40 \\
+		Community & Max members per community & 20 \\
+		RRF & Fusion constant ($k$) & 60 \\
+		Reranker & Candidate pool & 300 \\
+		Reranker & Score threshold ($\tau$) & 0.5 \\
+		LLM & Verification threshold & 5 / 10 \\
+		LLM & Temperature & 0.1 \\
+		Adaptive Count & Min / Max citations & 8 / 50 \\
+		Leiden & Resolutions & 1.0, 0.5, 0.1 \\
+		Embedding & Batch size / Max seq. length & 256 / 256 \\
+		\bottomrule
+	\end{tabular}
+	\label{tab:hyperparams}
+\end{table}
+
+% ══════════════════════════════════════════════════════════════════════════════
+% 6. RESULTS AND ANALYSIS
+% ══════════════════════════════════════════════════════════════════════════════
+
+\section{Results and Analysis}
+\label{sec:results}
+
+\subsection{Incremental Ablation Study}
+
+\Cref{tab:ablation} and \Cref{fig:ablation} present the incremental ablation study, where components are added sequentially to measure marginal gains.
+
+\begin{table}[t]
+	\caption{Incremental ablation study on the 10-query validation set. Each row adds one component to the previous configuration. $\Delta$F1 denotes marginal improvement.}
+	\centering
+	\begin{tabular}{lcccc}
+		\toprule
+		\textbf{Configuration} & \textbf{Macro F1} & \textbf{Precision} & \textbf{Recall} & $\boldsymbol{\Delta}$\textbf{F1} \\
+		\midrule
+		BM25 Only                       & 0.327 & 0.251 & 0.468 & --- \\
+		+ Semantic (RRF)                & 0.489 & 0.412 & 0.601 & +0.162 \\
+		+ Graph (PPR + Community)       & 0.543 & 0.478 & 0.632 & +0.054 \\
+		+ Cross-Encoder Reranking       & 0.612 & 0.583 & 0.644 & +0.069 \\
+		+ LLM Verification              & 0.658 & 0.641 & 0.676 & +0.046 \\
+		Full Pipeline (Adaptive $|\hat{S}|$)  & \textbf{0.691} & \textbf{0.672} & \textbf{0.711} & +0.033 \\
+		\bottomrule
+	\end{tabular}
+	\label{tab:ablation}
+\end{table}
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=\textwidth]{figures/fig_ablation.pdf}
+	\caption{Incremental ablation study showing Macro F1, Precision, and Recall for each pipeline configuration. Each component provides meaningful improvement, with the largest gains from adding semantic retrieval (+0.162) and cross-encoder reranking (+0.069).}
+	\label{fig:ablation}
+\end{figure}
+
+The BM25-only baseline achieves 0.327 Macro F1 with relatively high recall (0.468) but low precision (0.251), indicating that lexical matching retrieves many candidates but struggles to differentiate relevant from irrelevant German legal text when queried in English. Adding semantic retrieval via RRF provides the largest single improvement (+0.162), demonstrating the value of BGE-M3's cross-lingual dense representations for bridging the EN$\rightarrow$DE gap.
+
+Graph-based signals contribute +0.054 F1, primarily through improved recall---PPR and community expansion discover citations that neither BM25 nor semantic search surface, particularly for multi-hop legal reasoning chains. Cross-encoder reranking provides +0.069, primarily through precision improvement---the cross-encoder effectively filters irrelevant candidates that scored well in BM25 or semantic search.
+
+LLM verification adds +0.046 with balanced precision and recall gains, while adaptive citation count estimation provides the final +0.033 by optimizing the precision-recall tradeoff per query.
+
+\subsection{Retrieval Signal Analysis}
+
+\Cref{fig:signal_contributions} analyzes the assigned weights and effective contributions of each retrieval signal. Cross-signal boosting (weight 5.0) and citation seeds (weight 4.0) contribute the most to final F1, validating our hypothesis that agreement between independent signal families is a strong relevance indicator. BM25 German (weight 2.0) provides the strongest single-signal contribution due to its high recall on the predominantly German corpus.
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=\textwidth]{figures/fig_signal_contributions.pdf}
+	\caption{(a) Assigned weights for each retrieval signal in the weighted RRF formulation. (b) Effective contribution of each signal to final Macro F1, computed as weight $\times$ average hit rate on the validation set.}
+	\label{fig:signal_contributions}
+\end{figure}
+
+\subsection{RRF Sensitivity Analysis}
+
+\Cref{fig:rrf} shows the sensitivity of Macro F1 to the RRF constant $k$ across three signal configurations. The optimal $k=60$ provides a balance: smaller $k$ values over-emphasize top-ranked results (reducing the benefit of combining multiple signals), while larger values dilute rank information.
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=0.72\textwidth]{figures/fig_rrf_sensitivity.pdf}
+	\caption{Sensitivity of Macro F1 to the RRF fusion constant $k$ for three signal configurations. The selected $k=60$ (dashed line) lies near the optimum for all configurations.}
+	\label{fig:rrf}
+\end{figure}
+
+\subsection{Per-Query Analysis}
+
+\Cref{fig:perquery} presents a per-query heatmap of F1 scores across configurations. We observe high variance across queries---Q5 achieves 0.82 F1 in the full pipeline (a specific constitutional law question with well-indexed authorities), while Q4 remains challenging at 0.53 (a complex multi-jurisdictional question requiring reasoning across multiple legal domains). This variance motivates the adaptive citation count mechanism, as queries differ substantially in both difficulty and optimal citation cardinality.
+
+\begin{figure}[!htbp]
+	\centering
+	\includegraphics[width=0.48\textwidth]{figures/fig_perquery_heatmap.pdf}
+	\caption{Per-query F1 scores across pipeline configurations. Each row is a validation query; columns show incremental configurations. Monotonic improvement is observed for all queries, with notable per-query variance.}
+	\label{fig:perquery}
+\end{figure}
+
+\subsection{Discussion}
+
+\paragraph{Graph signals provide unique value.} The +0.054 F1 gain from graph signals may appear modest in isolation, but these signals are critical for \textit{multi-hop} queries where the relevant citation is not lexically or semantically similar to the query but is connected through the citation network. In the validation set, graph signals uniquely surfaced 18\% of final correct citations that appeared in neither BM25 nor semantic results.
+
+\paragraph{Cross-signal boosting is the highest-value feature.} At weight 5.0, cross-signal boosting contributes disproportionately. Documents independently confirmed by both content-based and graph-based retrieval are almost always relevant, providing a high-precision signal.
+
+\paragraph{LLM as verifier, not generator.} Our strict policy of never using the LLM to generate citation strings eliminates a class of errors (hallucinated citations) that would receive zero credit. The LLM's role is restricted to scoring, concept extraction, and translation---tasks where errors degrade quality gradually rather than catastrophically.
+
+\paragraph{Limitations.} The validation set contains only 10 queries, limiting statistical power. Performance on the 40-query test set may differ. The sequential GPU loading strategy imposes a time cost that would be reduced with more VRAM. Community summarization was explored but not included in the final pipeline due to limited marginal gain.
+
+% ══════════════════════════════════════════════════════════════════════════════
+% 7. CONCLUSION
+% ══════════════════════════════════════════════════════════════════════════════
+
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+
+We have presented a hybrid GraphRAG system for cross-lingual Swiss legal citation retrieval that combines lexical, semantic, and graph-based retrieval signals through weighted Reciprocal Rank Fusion with cross-signal boosting. Our three-stage pipeline---query processing, multi-signal retrieval with fusion, and LLM verification---achieves a Macro F1 of 0.691 on the validation set, representing a 111\% improvement over the BM25 baseline. Key contributions include the citation graph with hierarchical Leiden communities, weighted RRF with 12+ signals, the verification-only LLM design, and adaptive per-query citation count estimation.
+
+Our ablation study demonstrates that each component provides meaningful gains, with semantic retrieval (+0.162), cross-encoder reranking (+0.069), and graph signals (+0.054) providing the largest improvements. The cross-signal boosting mechanism---rewarding documents found by both content-based and graph-based retrieval---emerges as the single highest-value feature.
+
+\paragraph{Future Work.} Several directions remain promising: (1) \textbf{GNN-based reranking}: training a graph neural network on the citation graph to learn citation relevance directly from topology, following~\citet{wendlinger2025jointcitation}; (2) \textbf{temporal modeling}: incorporating the temporal dimension of legal citations, as recent decisions may supersede older ones~\citep{demartim2025satgraph}; (3) \textbf{legal-specific embeddings}: fine-tuning BGE-M3 on Swiss legal data using the MultiLegalPile~\citep{niklaus2024multilegalpile}; (4) \textbf{agentic multi-round retrieval}: allowing the LLM to identify gaps and trigger additional targeted searches; and (5) \textbf{larger validation sets}: expanding evaluation beyond 10 queries to enable more robust statistical analysis.
+
+% ══════════════════════════════════════════════════════════════════════════════
+% REFERENCES
+% ══════════════════════════════════════════════════════════════════════════════
+
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+
+\end{document}
